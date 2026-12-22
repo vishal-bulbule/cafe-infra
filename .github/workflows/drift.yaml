@@ -1,0 +1,71 @@
+# .github/workflows/drift.yaml
+name: Drift check
+
+on:
+  schedule:
+    - cron: '30 1 * * *'   # every night at 01:30 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+  issues: write
+
+env:
+  TF_VAR_project_id: ${{ vars.PROJECT_ID }}
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+defaults:
+  run:
+    working-directory: terraform
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.TF_WIF_PROVIDER }}
+          service_account: tf-plan@${{ vars.PROJECT_ID }}.iam.gserviceaccount.com
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+      - run: terraform init -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+
+      # 0 = no changes, 1 = error, 2 = the real world is different from the files
+      - name: Plan
+        id: plan
+        run: |
+          set +e
+          terraform plan -lock=false -no-color -detailed-exitcode > plan.txt
+          code=$?
+          set -e
+          cat plan.txt
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update the drift issue
+        if: steps.plan.outputs.code == '2'
+        run: |
+          { echo "The nightly plan found changes made outside Terraform."
+            echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo '```'; grep -E '^\s*[-+~]|Plan:|changed outside' plan.txt | head -n 80; echo '```'; } > issue.md
+          gh label create drift --color B60205 --force
+          open=$(gh issue list --label drift --state open --json number --jq '.[0].number')
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body-file issue.md
+          else
+            gh issue create --title "Drift found in production" --label drift --body-file issue.md
+          fi
+
+      - name: Close the drift issue
+        if: steps.plan.outputs.code == '0'
+        run: |
+          for n in $(gh issue list --label drift --state open --json number --jq '.[].number'); do
+            gh issue close "$n" --comment "Nightly plan is clean again."
+          done
+
+      - name: Fail on drift or error
+        if: steps.plan.outputs.code != '0'
+        run: exit 1

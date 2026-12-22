@@ -31,4 +31,4 @@ resource "google_artifact_registry_repository" "images" {
       older_than = "30d"
     }
   }
-}
+}# applied by the pipeline
